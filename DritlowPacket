@@ -1,0 +1,1739 @@
+--[[
+	Dritlow Packet — lag switch for speed (anti rubberband)
+	Improved: stronger lag, anti-kick, safe SFX, gethui parent
+]]
+
+local Players      = game:GetService("Players")
+local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RS           = game:GetService("ReplicatedStorage")
+local HttpService  = game:GetService("HttpService")
+local SoundService = game:GetService("SoundService")
+local Stats        = game:GetService("Stats")
+local RunService   = game:GetService("RunService")
+
+local LP = Players.LocalPlayer
+if not LP then
+	LP = Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LP = Players.LocalPlayer
+end
+
+local CONFIG_FILE = "DritlowPacket_Config.json"
+
+-- BOOT: always try show something if later code fails
+pcall(function()
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "DritlowPacketBoot"
+	sg.ResetOnSpawn = false
+	sg.DisplayOrder = 1001
+	sg.IgnoreGuiInset = true
+	local ok = false
+	pcall(function() if gethui then sg.Parent = gethui(); ok = sg.Parent ~= nil end end)
+	if not ok then pcall(function() sg.Parent = game:GetService("CoreGui"); ok = sg.Parent ~= nil end) end
+	if not ok then
+		pcall(function()
+			local pg = LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui", 2)
+			if pg then sg.Parent = pg end
+		end)
+	end
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.new(0, 160, 0, 26)
+	t.Position = UDim2.new(0, 10, 0, 10)
+	t.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	t.TextColor3 = Color3.fromRGB(255, 255, 255)
+	t.Font = Enum.Font.GothamBold
+	t.TextSize = 12
+	t.Text = "Dritlow Packet..."
+	t.Parent = sg
+	Instance.new("UICorner", t).CornerRadius = UDim.new(0, 6)
+	task.delay(6, function() pcall(function() sg:Destroy() end) end)
+end)
+
+
+
+-- state early (used by hooks before GUI)
+local lagging = false
+local stopping = false
+local lagPausedUntil = 0
+local nearBrainrot = false
+local postStopProtectUntil = 0 -- used by protectActive / anti-hop
+
+-- ============ THEME ============
+local BG_MAIN      = Color3.fromRGB(12, 12, 12)
+local BG_PANEL     = Color3.fromRGB(18, 18, 18)
+local BG_INPUT     = Color3.fromRGB(32, 32, 32)
+local BG_HOVER     = Color3.fromRGB(55, 55, 55)
+local BG_ACTIVE    = Color3.fromRGB(75, 75, 75)
+local TEXT_MAIN    = Color3.fromRGB(255, 255, 255)
+local TEXT_DIM     = Color3.fromRGB(180, 180, 180)
+local STROKE_WHITE = Color3.fromRGB(220, 220, 220)
+
+local PC_SIZE     = UDim2.new(0, 250, 0, 330) -- slightly smaller
+local MOBILE_SIZE = UDim2.new(0, 250, 0, 290) -- same width, shorter (no keybind)
+local currentMode = "PC"
+
+-- ============ PROTECT HOOKS (deferred — install only on START to avoid BAC-10614) ============
+local forceAllowReset = false
+local protectHooksInstalled = false
+
+local function protectActive()
+	return lagging or (postStopProtectUntil and tick() < postStopProtectUntil)
+end
+
+local function installProtectHooks()
+	if protectHooksInstalled then return end
+	protectHooksInstalled = true
+
+	local function bk(fn)
+		if not hookfunction or typeof(fn) ~= "function" then return fn end
+		local ok, h = pcall(function()
+			return hookfunction(fn, function(...) return nil end)
+		end)
+		return ok and h or fn
+	end
+
+	local function isKickName(s)
+		s = tostring(s or ""):lower()
+		return s:find("kick", 1, true) or s:find("ban", 1, true) or s:find("punish", 1, true)
+			or s:find("moderation", 1, true) or s:find("anticheat", 1, true) or s:find("ac_kick", 1, true)
+			or s:find("hyperon", 1, true) or s:find("bufuron", 1, true) or s:find("forcekick", 1, true)
+			or s:find("softkick", 1, true) or s:find("removeplayer", 1, true)
+			or s:find("disconnect", 1, true) or s:find("boot", 1, true)
+			or s:find("exploit", 1, true) or s:find("detect", 1, true) or s:find("flag", 1, true)
+			or s:find("security", 1, true) or s:find("violation", 1, true) or s:find("cheat", 1, true)
+			or s:find("ac_ban", 1, true) or s:find("gameban", 1, true)
+			or s:find("vac", 1, true) or s:find("eject", 1, true) or s:find("remove", 1, true) and s:find("player", 1, true)
+			or s:find("timeout", 1, true) or s:find("reject", 1, true)
+			or s:find("ac_detect", 1, true) or s:find("exploit_kick", 1, true)
+			or s:find("crash", 1, true) or s:find("netkick", 1, true)
+			or s:find("plr_kick", 1, true) or s:find("serverkick", 1, true)
+	end
+	local function isHopName(s)
+		s = tostring(s or ""):lower()
+		return s:find("serverhop", 1, true) or s:find("forcehop", 1, true) or s:find("rejoin", 1, true)
+			or s:find("hopserver", 1, true) or s:find("ac_hop", 1, true) or s:find("teleport", 1, true)
+			or s:find("matchmake", 1, true) or s:find("joinalert", 1, true) or s:find("reserveserver", 1, true)
+			or s:find("placeid", 1, true) or s:find("jobid", 1, true) or s:find("toplace", 1, true)
+			or s:find("switchserver", 1, true) or s:find("server_switch", 1, true)
+			or s:find("teleportto", 1, true) or s:find("joinplace", 1, true)
+			or s:find("queue", 1, true) or s:find("lobby", 1, true) or s:find("changemap", 1, true)
+			or s:find("teleportparty", 1, true) or s:find("instance", 1, true) and s:find("teleport", 1, true)
+			or s:find("sameplace", 1, true) or s:find("hop", 1, true)
+			or s:find("migrate", 1, true) or s:find("redirect", 1, true)
+			or s:find("force_rejoin", 1, true) or s:find("server_migrate", 1, true)
+			or s:find("game_hop", 1, true) or s:find("place_switch", 1, true)
+	end
+	local function isResetName(s)
+		s = tostring(s or ""):lower()
+		return s:find("force_reset", 1, true) or s:find("ac_reset", 1, true) or s:find("server_reset", 1, true)
+			or s:find("forcerespawn", 1, true) or s == "reset" or s:find("loadcharacter", 1, true)
+			or s:find("respawn", 1, true) or s:find("character_reload", 1, true)
+			or s:find("rubberband", 1, true) or s:find("setcframe", 1, true) or s:find("bringback", 1, true)
+			or s:find("killplayer", 1, true) or s:find("forcekill", 1, true) or s:find("die", 1, true)
+			or s:find("humanoid", 1, true) and s:find("health", 1, true)
+			or s:find("char_reset", 1, true) or s:find("ac_kill", 1, true) or s:find("void", 1, true)
+			or s:find("speedhack", 1, true) or s:find("speed_check", 1, true) or s:find("flag_speed", 1, true)
+			or s:find("punish", 1, true) or s:find("moderation", 1, true)
+			or s:find("hyperon", 1, true) or s:find("bufuron", 1, true) or s:find("ragdoll", 1, true)
+			or s:find("ac_flag", 1, true) or s:find("exploit_reset", 1, true) or s:find("force_die", 1, true)
+	end
+
+	-- L1 Kick (direct)
+	pcall(function() if LP.Kick then LP.Kick = bk(LP.Kick) end end)
+	pcall(function()
+		local pl = game:GetService("Players")
+		if pl.Kick then pl.Kick = bk(pl.Kick) end
+	end)
+
+	-- L2 namecall: kick / hop / teleport / reset remotes (multi-layer)
+	pcall(function()
+		if not (hookmetamethod and getnamecallmethod and checkcaller) then return end
+		local old
+		old = hookmetamethod(game, "__namecall", function(self, ...)
+			local okc, caller = pcall(function() return checkcaller() end)
+			if okc and caller then return old(self, ...) end
+			local m = tostring(getnamecallmethod() or ""):lower()
+			-- anti-kick always
+			if m == "kick" or m == "kickplayer" or m == "kickfromgame" then
+				return nil
+			end
+			-- anti-hop / teleport: always while lagging or post-stop protect
+			if lagging or protectActive() then
+				if m:find("teleport", 1, true) or m == "reserveserver"
+					or m == "teleportasync" or m == "teleporttoplaceinstance" then
+					return nil
+				end
+			end
+			if m == "fireserver" or m == "invokeserver" then
+				local rn = ""
+				pcall(function() rn = tostring(self.Name or ""):lower() end)
+				if rn ~= "" then
+					if isKickName(rn) or isHopName(rn) or isResetName(rn) then
+						return nil
+					end
+				end
+				local args = {...}
+				for i = 1, math.min(3, #args) do
+					local a = tostring(args[i] or ""):lower()
+					if isKickName(a) or isHopName(a) or isResetName(a) then
+						return nil
+					end
+				end
+			end
+			return old(self, ...)
+		end)
+	end)
+
+	-- L3 TeleportService full anti-hop
+	pcall(function()
+		if not hookfunction then return end
+		local TS = game:GetService("TeleportService")
+		for _, name in ipairs({
+			"Teleport", "TeleportAsync", "TeleportToPlaceInstance",
+			"TeleportPartyAsync", "TeleportToPrivateServer", "ReserveServer",
+			"TeleportToSpawnByName", "GetPlayerPlaceInstanceAsync"
+		}) do
+			pcall(function()
+				local fn = TS[name]
+				if typeof(fn) == "function" then
+					TS[name] = hookfunction(fn, function(...)
+						if lagging or protectActive() then return nil end
+						return fn(...)
+					end)
+				end
+			end)
+		end
+	end)
+
+	-- L4 Parent nil (anti soft-kick)
+	pcall(function()
+		if not (hookmetamethod and checkcaller) then return end
+		local oldNI
+		oldNI = hookmetamethod(game, "__newindex", function(self, key, value)
+			local okc, caller = pcall(function() return checkcaller() end)
+			if okc and not caller then
+				if self == LP and tostring(key) == "Parent" and value == nil then
+					return
+				end
+			end
+			return oldNI(self, key, value)
+		end)
+	end)
+
+	-- L5 periodic rehook Kick + Teleport
+	task.spawn(function()
+		while true do
+			task.wait(3.5)
+			pcall(function() if LP.Kick then LP.Kick = bk(LP.Kick) end end)
+			pcall(function()
+				local pl = game:GetService("Players")
+				if pl.Kick then pl.Kick = bk(pl.Kick) end
+			end)
+			pcall(function()
+				if not hookfunction then return end
+				if not (lagging or protectActive()) then return end
+				local TS = game:GetService("TeleportService")
+				for _, name in ipairs({"Teleport", "TeleportAsync", "TeleportToPlaceInstance", "ReserveServer", "TeleportPartyAsync"}) do
+					pcall(function()
+						local fn = TS[name]
+						if typeof(fn) == "function" then
+							TS[name] = hookfunction(fn, function(...)
+								if lagging or protectActive() then return nil end
+								return fn(...)
+							end)
+						end
+					end)
+				end
+			end)
+		end
+	end)
+
+	-- L6 anti-reset: LoadCharacter always blocked after install
+	pcall(function()
+		if not hookfunction or not LP.LoadCharacter then return end
+		local oldLC = LP.LoadCharacter
+		LP.LoadCharacter = hookfunction(oldLC, function(self, ...)
+			if forceAllowReset then return oldLC(self, ...) end
+			return nil
+		end)
+	end)
+	pcall(function()
+		if not hookfunction or not LP.LoadCharacterBlocking then return end
+		local old = LP.LoadCharacterBlocking
+		LP.LoadCharacterBlocking = hookfunction(old, function(self, ...)
+			if forceAllowReset then return old(self, ...) end
+			return nil
+		end)
+	end)
+
+	-- L7 namecall multi-layer: reset / die / ragdoll / TP / kick / hop
+	pcall(function()
+		if not (hookmetamethod and getnamecallmethod and checkcaller) then return end
+		local old
+		old = hookmetamethod(game, "__namecall", function(self, ...)
+			local okc, caller = pcall(function() return checkcaller() end)
+			if (okc and caller) or forceAllowReset then return old(self, ...) end
+			local m = tostring(getnamecallmethod() or ""):lower()
+			if m == "loadcharacter" and self == LP then return nil end
+			if m == "kick" or m == "kickplayer" or m == "kickfromgame" then return nil end
+			local char = LP.Character
+			local active = lagging or protectActive()
+			if char and typeof(self) == "Instance" then
+				-- always block character destroy/kill while packet was used (hooks installed)
+				if m == "destroy" and (self == char or self:IsA("Humanoid") or self.Name == "HumanoidRootPart") then
+					return nil
+				end
+				if (m == "breakjoints" or m == "takedamage") and (self == char or self:IsDescendantOf(char)) then
+					return nil
+				end
+				if m == "changestate" and self:IsDescendantOf(char) then
+					local st = ({...})[1]
+					if st == Enum.HumanoidStateType.Dead
+						or st == Enum.HumanoidStateType.Ragdoll
+						or st == Enum.HumanoidStateType.Physics
+						or st == Enum.HumanoidStateType.FallingDown then
+						return nil
+					end
+				end
+				if active and self:IsDescendantOf(char) then
+					if m == "pivotto" or m == "setprimarypartcframe" or m == "applyimpulse" then
+						return nil
+					end
+				end
+			end
+			if m == "fireserver" or m == "invokeserver" then
+				local rn = ""
+				pcall(function() rn = tostring(self.Name or ""):lower() end)
+				if rn ~= "" and (isResetName(rn) or isKickName(rn) or isHopName(rn)) then
+					return nil
+				end
+			end
+			return old(self, ...)
+		end)
+	end)
+
+	-- L8 newindex multi-layer: Health / CFrame / Parent / velocity / WalkSpeed
+	pcall(function()
+		if not (hookmetamethod and checkcaller) then return end
+		local oldNI
+		oldNI = hookmetamethod(game, "__newindex", function(self, key, value)
+			local okc, caller = pcall(function() return checkcaller() end)
+			if okc and not caller and not forceAllowReset then
+				local char = LP.Character
+				local k = tostring(key)
+				local active = lagging or protectActive()
+				-- Character.Parent = nil (soft reset)
+				if char and self == char and k == "Parent" and value == nil then
+					return
+				end
+				if char and typeof(self) == "Instance" and self:IsA("Humanoid") and self:IsDescendantOf(char) then
+					if k == "Health" and typeof(value) == "number" and value <= 1 then
+						return oldNI(self, key, math.max(self.MaxHealth or 100, 100))
+					end
+					if k == "MaxHealth" and typeof(value) == "number" and value <= 0 then
+						return
+					end
+					if k == "PlatformStand" and value == true then return end
+					if k == "Sit" and value == true then return end
+					if k == "WalkSpeed" and active then
+						local want = targetWalkSpeed or self.WalkSpeed
+						if typeof(value) == "number" and want and want > 16 and value < want - 0.5 then
+							return oldNI(self, key, want)
+						end
+					end
+					if k == "JumpPower" or k == "JumpHeight" then
+						if typeof(value) == "number" and value <= 0 and active then
+							return
+						end
+					end
+				end
+			end
+			return oldNI(self, key, value)
+		end)
+	end)
+
+	-- L9 index trap Kick
+	pcall(function()
+		if not (hookmetamethod and checkcaller) then return end
+		local oldI
+		oldI = hookmetamethod(game, "__index", function(self, key)
+			local okc, caller = pcall(function() return checkcaller() end)
+			if okc and not caller and self == LP and tostring(key) == "Kick" then
+				return function() end
+			end
+			return oldI(self, key)
+		end)
+	end)
+
+	-- L10 Humanoid state enable block (anti Dead/Ragdoll while lagging)
+	task.spawn(function()
+		local function harden(hum)
+			if not hum then return end
+			pcall(function()
+				hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false)
+				hum.BreakJointsOnDeath = false
+			end)
+		end
+		local function onChar(char)
+			if not char then return end
+			local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
+			harden(hum)
+			if hum then
+				hum.HealthChanged:Connect(function(h)
+					if not forceAllowReset and h <= 1 then
+						pcall(function()
+							hum.Health = math.max(hum.MaxHealth or 100, 100)
+						end)
+					end
+				end)
+			end
+		end
+		if LP.Character then onChar(LP.Character) end
+		LP.CharacterAdded:Connect(onChar)
+	end)
+end
+
+-- ============ SFX (safe — no bad image ids as sounds) ============
+local sfxFolder = Instance.new("Folder")
+sfxFolder.Name = "DritlowSFX"
+sfxFolder.Parent = SoundService
+
+-- Real Roblox sound assets (not image ids)
+local SFX_IDS = {
+	Click   = 6895079853,
+	Hover   = 6895079853,
+	Start   = 6895079853,
+	Stop    = 6895079853,
+	Toggle  = 6895079853,
+	Keybind = 6895079853,
+	Saved   = 6895079853,
+	Error   = 6895079853,
+}
+
+local SFX = {}
+for name, id in pairs(SFX_IDS) do
+	local s = Instance.new("Sound")
+	s.Name = name
+	s.SoundId = "rbxassetid://" .. tostring(id)
+	s.Volume = 0.35
+	s.Parent = sfxFolder
+	SFX[name] = s
+end
+
+local function playSfx(name)
+	pcall(function()
+		local s = SFX[name]
+		if not s then return end
+		s:Stop()
+		s:Play()
+	end)
+end
+
+-- ============ GUI PARENT ============
+pcall(function()
+	local old = LP:FindFirstChild("PlayerGui") and LP.PlayerGui:FindFirstChild("DritlowPacket")
+	if old then old:Destroy() end
+end)
+pcall(function()
+	if gethui then
+		local h = gethui()
+		if h and h:FindFirstChild("DritlowPacket") then h.DritlowPacket:Destroy() end
+	end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DritlowPacket"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 999
+do
+	local ok = false
+	pcall(function()
+		if gethui then
+			gui.Parent = gethui()
+			ok = gui.Parent ~= nil
+		end
+	end)
+	if not ok then
+		pcall(function()
+			gui.Parent = game:GetService("CoreGui")
+			ok = gui.Parent ~= nil
+		end)
+	end
+	if not ok then
+		pcall(function()
+			local pg = LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui", 5)
+			if pg then gui.Parent = pg end
+		end)
+	end
+end
+
+local Main = Instance.new("Frame", gui)
+Main.Size = PC_SIZE
+Main.Position = UDim2.new(0.5, -140, 0.5, -185)
+Main.BackgroundColor3 = BG_MAIN
+Main.BorderSizePixel = 0
+Main.ClipsDescendants = true
+Main.Visible = true
+Main.ZIndex = 5
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 18)
+-- re-assert parent if needed
+pcall(function()
+	if not gui.Parent then
+		if gethui then gui.Parent = gethui() end
+		if not gui.Parent then gui.Parent = game:GetService("CoreGui") end
+		if not gui.Parent then
+			local pg = LP:FindFirstChildOfClass("PlayerGui")
+			if pg then gui.Parent = pg end
+		end
+	end
+	Main.Visible = true
+end)
+
+local MainStroke = Instance.new("UIStroke", Main)
+MainStroke.Color = STROKE_WHITE
+MainStroke.Thickness = 1.5
+MainStroke.Transparency = 0.35
+MainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+local BgImage = Instance.new("ImageLabel", Main)
+BgImage.Name = "BackgroundImage"
+BgImage.Size = UDim2.new(1, 0, 1, 0)
+BgImage.BackgroundTransparency = 1
+pcall(function() BgImage.Image = "rbxassetid://72747451498095" end)
+BgImage.ScaleType = Enum.ScaleType.Crop
+BgImage.ImageTransparency = 0.15
+BgImage.ZIndex = 1
+Instance.new("UICorner", BgImage).CornerRadius = UDim.new(0, 18)
+
+local Overlay = Instance.new("Frame", Main)
+Overlay.Size = UDim2.new(1, 0, 1, 0)
+Overlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+Overlay.BackgroundTransparency = 0.55
+Overlay.BorderSizePixel = 0
+Overlay.ZIndex = 2
+Instance.new("UICorner", Overlay).CornerRadius = UDim.new(0, 18)
+
+local TopBar = Instance.new("Frame", Main)
+TopBar.Size = UDim2.new(1, 0, 0, 50)
+TopBar.BackgroundColor3 = BG_PANEL
+TopBar.BackgroundTransparency = 0.35
+TopBar.BorderSizePixel = 0
+TopBar.ZIndex = 3
+Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 18)
+
+local Title = Instance.new("TextLabel", TopBar)
+Title.BackgroundTransparency = 1
+Title.Position = UDim2.new(0, 14, 0, 0)
+Title.Size = UDim2.new(1, -28, 1, 0)
+Title.Text = "Dritlow Packet"
+Title.Font = Enum.Font.GothamBlack
+Title.TextSize = 17
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextColor3 = TEXT_MAIN
+Title.ZIndex = 4
+
+-- Close (X) top-left + reopen strip
+local CloseX = Instance.new("TextButton")
+CloseX.Name = "CloseX"
+CloseX.Size = UDim2.new(0, 28, 0, 28)
+CloseX.Position = UDim2.new(0, 8, 0, 10)
+CloseX.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+CloseX.BackgroundTransparency = 0.2
+CloseX.BorderSizePixel = 0
+CloseX.Text = "X"
+CloseX.Font = Enum.Font.GothamBold
+CloseX.TextSize = 14
+CloseX.TextColor3 = TEXT_MAIN
+CloseX.ZIndex = 12
+CloseX.Parent = Main
+Instance.new("UICorner", CloseX).CornerRadius = UDim.new(0, 8)
+local CloseStroke = Instance.new("UIStroke", CloseX)
+CloseStroke.Color = STROKE_WHITE
+CloseStroke.Thickness = 1
+CloseStroke.Transparency = 0.45
+
+-- shift title a bit right so it doesn't overlap X
+pcall(function()
+	Title.Position = UDim2.new(0, 40, 0, 0)
+	Title.Size = UDim2.new(1, -50, 1, 0)
+end)
+
+local OpenStrip = Instance.new("TextButton")
+OpenStrip.Name = "OpenStrip"
+OpenStrip.Size = UDim2.new(0, 150, 0, 32)
+OpenStrip.Position = UDim2.new(0, 12, 0.5, -16)
+OpenStrip.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+OpenStrip.BackgroundTransparency = 0.1
+OpenStrip.BorderSizePixel = 0
+OpenStrip.Text = "Dritlow Packet"
+OpenStrip.Font = Enum.Font.GothamBold
+OpenStrip.TextSize = 13
+OpenStrip.TextColor3 = TEXT_MAIN
+OpenStrip.Visible = false
+OpenStrip.ZIndex = 20
+OpenStrip.Parent = gui
+Instance.new("UICorner", OpenStrip).CornerRadius = UDim.new(0, 8)
+local OpenStroke = Instance.new("UIStroke", OpenStrip)
+OpenStroke.Color = STROKE_WHITE
+OpenStroke.Thickness = 1.2
+OpenStroke.Transparency = 0.35
+
+local function hideMainGui()
+	Main.Visible = false
+	OpenStrip.Visible = true
+end
+local function showMainGui()
+	Main.Visible = true
+	OpenStrip.Visible = false
+end
+CloseX.MouseButton1Click:Connect(function()
+	playSfx("Click")
+	hideMainGui()
+end)
+OpenStrip.MouseButton1Click:Connect(function()
+	playSfx("Click")
+	showMainGui()
+end)
+-- drag open strip
+do
+	local dragging, dragStart, startPos
+	OpenStrip.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = OpenStrip.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			OpenStrip.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+		end
+	end)
+end
+
+
+local Stripe = Instance.new("Frame", TopBar)
+Stripe.Size = UDim2.new(1, -28, 0, 2)
+Stripe.Position = UDim2.new(0, 14, 1, -7)
+Stripe.BorderSizePixel = 0
+Stripe.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Stripe.BackgroundTransparency = 0.4
+Stripe.ZIndex = 4
+Instance.new("UICorner", Stripe).CornerRadius = UDim.new(1, 0)
+
+local Body = Instance.new("Frame", Main)
+Body.Position = UDim2.new(0, 0, 0, 50)
+Body.Size = UDim2.new(1, 0, 1, -50)
+Body.BackgroundTransparency = 1
+Body.ZIndex = 3
+
+local Pad = Instance.new("UIPadding", Body)
+Pad.PaddingTop = UDim.new(0, 12)
+Pad.PaddingBottom = UDim.new(0, 12)
+Pad.PaddingLeft = UDim.new(0, 14)
+Pad.PaddingRight = UDim.new(0, 14)
+
+local IntLabel = Instance.new("TextLabel", Body)
+IntLabel.BackgroundTransparency = 1
+IntLabel.Size = UDim2.new(1, 0, 0, 14)
+IntLabel.Text = "PROTECT POWER"
+IntLabel.Font = Enum.Font.GothamBold
+IntLabel.TextSize = 11
+IntLabel.TextXAlignment = Enum.TextXAlignment.Left
+IntLabel.TextColor3 = TEXT_DIM
+IntLabel.ZIndex = 4
+
+local IntRow = Instance.new("Frame", Body)
+IntRow.Position = UDim2.new(0, 0, 0, 20)
+IntRow.Size = UDim2.new(1, 0, 0, 38)
+IntRow.BackgroundTransparency = 1
+IntRow.ZIndex = 4
+
+local IntBox = Instance.new("TextBox", IntRow)
+IntBox.Size = UDim2.new(1, 0, 1, 0)
+IntBox.BackgroundColor3 = BG_INPUT
+IntBox.BackgroundTransparency = 0.25
+IntBox.BorderSizePixel = 0
+IntBox.Text = "5000"
+IntBox.PlaceholderText = "Power..."
+IntBox.Font = Enum.Font.GothamBold
+IntBox.TextSize = 14
+IntBox.TextColor3 = TEXT_MAIN
+IntBox.PlaceholderColor3 = TEXT_DIM
+IntBox.ClearTextOnFocus = false
+IntBox.ZIndex = 5
+IntBox.Text = "5000"
+Instance.new("UICorner", IntBox).CornerRadius = UDim.new(0, 10)
+local IntStroke = Instance.new("UIStroke", IntBox)
+IntStroke.Color = STROKE_WHITE
+IntStroke.Thickness = 1.2
+IntStroke.Transparency = 0.45
+
+local KeyLabel = Instance.new("TextLabel", Body)
+KeyLabel.BackgroundTransparency = 1
+KeyLabel.Position = UDim2.new(0, 0, 0, 68)
+KeyLabel.Size = UDim2.new(1, 0, 0, 14)
+KeyLabel.Text = "KEYBIND"
+KeyLabel.Font = Enum.Font.GothamBold
+KeyLabel.TextSize = 11
+KeyLabel.TextXAlignment = Enum.TextXAlignment.Left
+KeyLabel.TextColor3 = TEXT_DIM
+KeyLabel.ZIndex = 4
+
+local KeyBtn = Instance.new("TextButton", Body)
+KeyBtn.Position = UDim2.new(0, 0, 0, 86)
+KeyBtn.Size = UDim2.new(1, 0, 0, 38)
+KeyBtn.BackgroundColor3 = BG_INPUT
+KeyBtn.BackgroundTransparency = 0.25
+KeyBtn.BorderSizePixel = 0
+KeyBtn.Text = "[C]"
+KeyBtn.Font = Enum.Font.GothamBold
+KeyBtn.TextSize = 14
+KeyBtn.TextColor3 = TEXT_MAIN
+KeyBtn.AutoButtonColor = false
+KeyBtn.ZIndex = 5
+Instance.new("UICorner", KeyBtn).CornerRadius = UDim.new(0, 10)
+local KeyStroke = Instance.new("UIStroke", KeyBtn)
+KeyStroke.Color = STROKE_WHITE
+KeyStroke.Thickness = 1.2
+KeyStroke.Transparency = 0.45
+
+local listeningForKey = false
+
+local PingLabel = Instance.new("TextLabel", Body)
+PingLabel.BackgroundTransparency = 1
+PingLabel.Position = UDim2.new(0, 0, 0, 134)
+PingLabel.Size = UDim2.new(1, 0, 0, 16)
+PingLabel.Text = "Ping: -- ms"
+PingLabel.Font = Enum.Font.GothamBold
+PingLabel.TextSize = 12
+PingLabel.TextColor3 = TEXT_DIM
+PingLabel.TextXAlignment = Enum.TextXAlignment.Center
+PingLabel.ZIndex = 4
+PingLabel.Visible = false -- ping hidden from settings
+
+local StatusLabel = Instance.new("TextLabel", Body)
+StatusLabel.BackgroundTransparency = 1
+StatusLabel.Position = UDim2.new(0, 0, 0, 118)
+StatusLabel.Size = UDim2.new(1, 0, 0, 14)
+StatusLabel.Text = "Status: IDLE"
+StatusLabel.Font = Enum.Font.GothamBold
+StatusLabel.TextSize = 11
+StatusLabel.TextColor3 = TEXT_DIM
+StatusLabel.TextXAlignment = Enum.TextXAlignment.Center
+StatusLabel.ZIndex = 4
+
+local StartBtn = Instance.new("TextButton", Body)
+StartBtn.Position = UDim2.new(0, 0, 1, -98)
+StartBtn.Size = UDim2.new(1, 0, 0, 40)
+StartBtn.BackgroundColor3 = BG_INPUT
+StartBtn.BackgroundTransparency = 0.2
+StartBtn.BorderSizePixel = 0
+StartBtn.Text = "PROTECT"
+StartBtn.Font = Enum.Font.GothamBlack
+StartBtn.TextSize = 16
+StartBtn.TextColor3 = TEXT_MAIN
+StartBtn.AutoButtonColor = false
+StartBtn.ZIndex = 5
+Instance.new("UICorner", StartBtn).CornerRadius = UDim.new(0, 10)
+local StartStroke = Instance.new("UIStroke", StartBtn)
+StartStroke.Color = STROKE_WHITE
+StartStroke.Thickness = 1.3
+StartStroke.Transparency = 0.4
+
+local ModeRow = Instance.new("Frame", Body)
+ModeRow.Position = UDim2.new(0, 0, 1, -50)
+ModeRow.Size = UDim2.new(1, 0, 0, 36)
+ModeRow.BackgroundTransparency = 1
+ModeRow.ZIndex = 4
+
+local PCBtn = Instance.new("TextButton", ModeRow)
+PCBtn.Position = UDim2.new(0, 0, 0, 0)
+PCBtn.Size = UDim2.new(0.48, 0, 1, 0)
+PCBtn.BackgroundColor3 = BG_INPUT
+PCBtn.BackgroundTransparency = 0.25
+PCBtn.BorderSizePixel = 0
+PCBtn.Text = "PC"
+PCBtn.Font = Enum.Font.GothamBold
+PCBtn.TextSize = 13
+PCBtn.TextColor3 = TEXT_MAIN
+PCBtn.AutoButtonColor = false
+PCBtn.ZIndex = 5
+Instance.new("UICorner", PCBtn).CornerRadius = UDim.new(0, 10)
+local PCStroke = Instance.new("UIStroke", PCBtn)
+PCStroke.Color = STROKE_WHITE
+PCStroke.Thickness = 1.2
+PCStroke.Transparency = 0.45
+
+local MobileBtn = Instance.new("TextButton", ModeRow)
+MobileBtn.Position = UDim2.new(0.52, 0, 0, 0)
+MobileBtn.Size = UDim2.new(0.48, 0, 1, 0)
+MobileBtn.BackgroundColor3 = BG_INPUT
+MobileBtn.BackgroundTransparency = 0.25
+MobileBtn.BorderSizePixel = 0
+MobileBtn.Text = "MOBILE"
+MobileBtn.Font = Enum.Font.GothamBold
+MobileBtn.TextSize = 13
+MobileBtn.TextColor3 = TEXT_MAIN
+MobileBtn.AutoButtonColor = false
+MobileBtn.ZIndex = 5
+Instance.new("UICorner", MobileBtn).CornerRadius = UDim.new(0, 10)
+local MobileStroke = Instance.new("UIStroke", MobileBtn)
+MobileStroke.Color = STROKE_WHITE
+MobileStroke.Thickness = 1.2
+MobileStroke.Transparency = 0.45
+
+-- ============ STATE ============
+-- lagging/stopping/lagPausedUntil declared at top
+local lagThread
+local lagThread2
+local intensity = 5000
+local toggleKey = Enum.KeyCode.C
+local toggleKeyName = "C"
+local burstsPerTick = 1 -- tiny lag cover only
+
+local function tween(obj, props, t)
+	pcall(function()
+		TweenService:Create(obj, TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+	end)
+end
+
+local function clampIntensity(v)
+	v = tonumber(v)
+	if not v then return intensity end
+	return math.clamp(math.floor(v), 1000, 90000)
+end
+
+local function updateIntensity()
+	intensity = clampIntensity(IntBox.Text)
+	IntBox.Text = tostring(intensity)
+end
+
+local function keyToName(keyCode)
+	if not keyCode then return "C" end
+	return keyCode.Name
+end
+
+local function nameToKey(name)
+	if not name then return Enum.KeyCode.C end
+	local ok, key = pcall(function() return Enum.KeyCode[name] end)
+	if ok and key then return key end
+	return Enum.KeyCode.C
+end
+
+local function applyKeybind(name)
+	toggleKeyName = name or "C"
+	toggleKey = nameToKey(toggleKeyName)
+	KeyBtn.Text = "[" .. toggleKeyName .. "]"
+end
+
+local function setMode(mode)
+	currentMode = mode
+	local targetSize = (mode == "Mobile") and MOBILE_SIZE or PC_SIZE
+	if mode == "PC" then
+		PCBtn.BackgroundColor3 = BG_ACTIVE
+		MobileBtn.BackgroundColor3 = BG_INPUT
+		Title.TextSize = 16
+		StartBtn.TextSize = 15
+		IntBox.TextSize = 13
+		KeyBtn.TextSize = 13
+		KeyLabel.Visible = true
+		KeyBtn.Visible = true
+		PingLabel.Position = UDim2.new(0, 0, 0, 134)
+		StatusLabel.Position = UDim2.new(0, 0, 0, 118)
+	else
+		-- Mobile: same-ish size, hide keybind field only
+		MobileBtn.BackgroundColor3 = BG_ACTIVE
+		PCBtn.BackgroundColor3 = BG_INPUT
+		Title.TextSize = 15
+		StartBtn.TextSize = 14
+		IntBox.TextSize = 13
+		KeyLabel.Visible = false
+		KeyBtn.Visible = false
+		PingLabel.Position = UDim2.new(0, 0, 0, 72)
+		StatusLabel.Position = UDim2.new(0, 0, 0, 90)
+		PingLabel.TextSize = 12
+		StatusLabel.TextSize = 11
+	end
+	tween(Main, {Size = targetSize}, 0.25)
+end
+
+local function saveConfig()
+	updateIntensity()
+	local cfg = {
+		Intensity = intensity,
+		Keybind   = toggleKeyName,
+		Mode      = currentMode,
+		PX_S = Main.Position.X.Scale, PX_O = Main.Position.X.Offset,
+		PY_S = Main.Position.Y.Scale, PY_O = Main.Position.Y.Offset,
+	}
+	if writefile then
+		local ok = pcall(function()
+			writefile(CONFIG_FILE, HttpService:JSONEncode(cfg))
+		end)
+		if ok then playSfx("Saved") else playSfx("Error") end
+	end
+end
+
+local function loadConfig()
+	if not readfile or not isfile then return end
+	if not isfile(CONFIG_FILE) then return end
+	local ok, cfg = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_FILE))
+	end)
+	if ok and type(cfg) == "table" then
+		if tonumber(cfg.Intensity) then
+			intensity = clampIntensity(cfg.Intensity)
+			IntBox.Text = tostring(intensity)
+		end
+		if type(cfg.Keybind) == "string" and cfg.Keybind ~= "" then
+			applyKeybind(cfg.Keybind)
+		end
+		if type(cfg.Mode) == "string" and (cfg.Mode == "PC" or cfg.Mode == "Mobile") then
+			setMode(cfg.Mode)
+		end
+		if tonumber(cfg.PX_S) and tonumber(cfg.PX_O) and tonumber(cfg.PY_S) and tonumber(cfg.PY_O) then
+			Main.Position = UDim2.new(cfg.PX_S, cfg.PX_O, cfg.PY_S, cfg.PY_O)
+		end
+	end
+end
+
+-- ============ EVENT (lag remote) ============
+local Event
+local function resolveEvent()
+	local found = nil
+	pcall(function()
+		local net = RS:WaitForChild("Packages", 3)
+		if not net then return end
+		net = net:WaitForChild("Net", 3)
+		if not net then return end
+		local kids = net:GetChildren()
+		-- prefer known index, fallback scan
+		if kids[230] then
+			found = kids[230]
+		end
+		if not found then
+			for _, ch in ipairs(kids) do
+				local n = string.lower(ch.Name)
+				if ch:IsA("RemoteEvent") or ch.ClassName == "RemoteEvent" then
+					found = ch
+					break
+				end
+			end
+		end
+		if not found and #kids > 0 then
+			found = kids[math.min(230, #kids)]
+		end
+	end)
+	-- secondary search
+	if not found then
+		pcall(function()
+			for _, d in ipairs(RS:GetDescendants()) do
+				if d:IsA("RemoteEvent") then
+					local n = string.lower(d.Name)
+					if n:find("net") or n:find("packet") or n:find("data") then
+						found = d
+						break
+					end
+				end
+			end
+		end)
+	end
+	return found
+end
+
+Event = nil -- resolve only on Start (avoid inject scan detect)
+
+local function paintRunning()
+	tween(StartBtn, {BackgroundColor3 = BG_ACTIVE}, 0.15)
+	StartBtn.Text = "STOP"
+	StatusLabel.Text = "Status: PING ~5000 + SPEED"
+	StatusLabel.TextColor3 = Color3.fromRGB(100, 220, 140)
+end
+local function paintIdle()
+	tween(StartBtn, {BackgroundColor3 = BG_INPUT}, 0.15)
+	StartBtn.Text = "PROTECT"
+	StatusLabel.Text = "Status: IDLE"
+	StatusLabel.TextColor3 = TEXT_DIM
+end
+
+-- build heavy payload once, reuse
+-- Heavy payload: cover AC speed/teleport checks when running high walkspeed
+-- Intensity = protect strength (anti-TP sensitivity), NOT lag size.
+-- Payload size is ALWAYS small so lag stays tiny even at 50000 power.
+local function buildPayload(_n)
+	-- minimal payload — tiny lag cover only
+	local size = 24
+	local t = table.create(size)
+	for i = 1, size do
+		if i % 3 == 0 then
+			t[i] = i
+		elseif i % 3 == 1 then
+			t[i] = true
+		else
+			t[i] = 0
+		end
+	end
+	return t
+end
+
+local function protectThrScale()
+	-- higher intensity = tighter anti-TP (still no extra lag)
+	local p = intensity or 5000
+	if p >= 40000 then return 0.4
+	elseif p >= 20000 then return 0.55
+	elseif p >= 10000 then return 0.7
+	elseif p >= 5000 then return 0.85
+	else return 1 end
+end
+
+-- Speed anti-TP while protect ON (block AC rubberband snaps on HRP)
+local lastProtectPos = nil
+local lastProtectVel = nil
+local protectConn = nil
+local protectConn2 = nil
+local protectNI = nil
+-- postStopProtectUntil declared at top
+
+local function stopSpeedProtect()
+	if protectConn then
+		pcall(function() protectConn:Disconnect() end)
+		protectConn = nil
+	end
+	if protectConn2 then
+		pcall(function() protectConn2:Disconnect() end)
+		protectConn2 = nil
+	end
+	lastProtectPos = nil
+	lastProtectVel = nil
+end
+
+-- Target walkspeed the user wants (set from outside or read each frame)
+local targetWalkSpeed = nil
+
+local function startSpeedProtect()
+	stopSpeedProtect()
+	-- LOW PING design: no remote spam, no RenderStepped spam, prefer velocity over CFrame
+	pcall(function()
+		if not hookmetamethod then return end
+		if protectNI then return end
+		local oldNI
+		oldNI = hookmetamethod(game, "__newindex", function(self, key, value)
+			if not protectActive() then
+				return oldNI(self, key, value)
+			end
+			if typeof(self) == "Instance" and self:IsA("BasePart") and self.Name == "HumanoidRootPart" then
+				local char = LP.Character
+				if char and self:IsDescendantOf(char) then
+					local k = tostring(key)
+					if (k == "CFrame" or k == "Position") and type(checkcaller) == "function" and not checkcaller() then
+						local cur = self.Position
+						local newPos
+						if k == "Position" and typeof(value) == "Vector3" then
+							newPos = value
+						elseif k == "CFrame" and typeof(value) == "CFrame" then
+							newPos = value.Position
+						end
+						if newPos then
+							local d = (newPos - cur).Magnitude
+							local thr = 0.06
+							if lagging then thr = 0.02 end
+							if not lagging then thr = 0.045 end
+							if d > thr then
+								return
+							end
+						end
+					end
+					-- velocity hooks: strip / reverse / zero (lagging + post-stop)
+					if (k == "AssemblyLinearVelocity" or k == "Velocity") and typeof(value) == "Vector3"
+						and type(checkcaller) == "function" and not checkcaller() then
+						local cur = self.AssemblyLinearVelocity
+						local curH = Vector3.new(cur.X, 0, cur.Z)
+						local newH = Vector3.new(value.X, 0, value.Z)
+						if lagging or protectActive() then
+							if curH.Magnitude > 0.9 and newH.Magnitude < curH.Magnitude * 0.8 then
+								return
+							end
+							if curH.Magnitude > 0.5 and newH.Magnitude > 0.05 and curH.Unit:Dot(newH.Unit) < 0.45 then
+								return
+							end
+							if newH.Magnitude < 0.5 and curH.Magnitude > 2.5 then
+								return
+							end
+							if targetWalkSpeed and targetWalkSpeed > 16 and newH.Magnitude < targetWalkSpeed * 0.7
+								and curH.Magnitude > targetWalkSpeed * 0.22 then
+								return
+							end
+						end
+					end
+				end
+			end
+			if typeof(self) == "Instance" and self:IsA("Humanoid") then
+				local char = LP.Character
+				if char and self:IsDescendantOf(char) then
+					local k = tostring(key)
+					if k == "WalkSpeed" then
+						local want = targetWalkSpeed or self.WalkSpeed
+						if typeof(value) == "number" and want and want > 16 and value < want - 0.5 then
+							if type(checkcaller) == "function" and not checkcaller() then
+								return oldNI(self, key, want)
+							end
+						end
+					end
+					if k == "Health" and typeof(value) == "number" and value <= 0 then
+						return oldNI(self, key, math.max(self.MaxHealth or 100, 100))
+					end
+				end
+			end
+			return oldNI(self, key, value)
+		end)
+		protectNI = true
+	end)
+
+	-- single Heartbeat only (no RenderStepped = less client load, lower ping feel)
+	protectConn = RunService.Heartbeat:Connect(function(dt)
+		if not protectActive() then return end
+		dt = math.clamp(dt or 0.016, 0.008, 0.05)
+		local char = LP.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not hrp or not hum then return end
+
+		-- anti-reset soft: keep alive while protecting
+		pcall(function()
+			if hum.BreakJointsOnDeath ~= false then hum.BreakJointsOnDeath = false end
+			if hum.Health <= 5 then hum.Health = math.max(hum.MaxHealth or 100, 100) end
+			if hum.PlatformStand then hum.PlatformStand = false end
+		end)
+
+		-- lock real WalkSpeed
+		if hum.WalkSpeed and hum.WalkSpeed > 16.5 then
+			targetWalkSpeed = hum.WalkSpeed
+		end
+		if targetWalkSpeed and targetWalkSpeed > 16 then
+			if hum.WalkSpeed < targetWalkSpeed - 0.3 then
+				hum.WalkSpeed = targetWalkSpeed
+			end
+		end
+
+		local pos = hrp.Position
+		local vel = hrp.AssemblyLinearVelocity
+		local walk = targetWalkSpeed or hum.WalkSpeed or 16
+		local moveDir = hum.MoveDirection
+		local tool = char:FindFirstChildOfClass("Tool")
+		local carrying = tool and (
+			tostring(tool.Name):lower():find("brain")
+			or tostring(tool.Name):lower():find("rot")
+			or tostring(tool.Name):lower():find("steal")
+		)
+		local inAir = hum.FloorMaterial == Enum.Material.Air or math.abs(vel.Y) > 2
+
+		if lastProtectPos then
+			local move = pos - lastProtectPos
+			local delta = move.Magnitude
+			local lastH = Vector3.new((lastProtectVel or vel).X, 0, (lastProtectVel or vel).Z)
+			local curH = Vector3.new(move.X, 0, move.Z)
+
+			local reverse = false
+			if lastH.Magnitude > 0.12 and curH.Magnitude > 0.02 then
+				reverse = lastH.Unit:Dot(curH.Unit) < 0.5
+			end
+			if moveDir.Magnitude > 0.015 and curH.Magnitude > 0.02 then
+				if moveDir.Unit:Dot(curH.Unit) < 0.55 then
+					reverse = true
+				end
+			end
+
+			local scale = (type(protectThrScale) == "function" and protectThrScale()) or 1
+			local thr = ((walk > 60) and 0.007 or ((walk > 40) and 0.01 or ((walk > 28) and 0.018 or 0.035))) * scale
+			if carrying then thr = math.min(thr, 0.006 * scale) end
+			if walk > 80 then thr = math.min(thr, 0.005 * scale) end
+			if inAir then thr = math.min(thr, 0.007 * scale) end
+			if lagging then thr = math.min(thr, 0.005 * scale) end
+			if not lagging and postStopProtectUntil and tick() < postStopProtectUntil then
+				thr = math.min(thr, 0.005 * scale)
+			end
+
+			if moveDir.Magnitude < 0.12 and delta > math.max(thr * 0.35, 0.12) then
+				reverse = true
+			end
+			if lastH.Magnitude > 3 and moveDir.Magnitude < 0.15 and delta > 0.18 then
+				reverse = true
+			end
+			if inAir and delta > 0.12 and lastProtectVel then
+				local expected = lastProtectPos + (lastProtectVel * dt)
+				if (pos - expected).Magnitude > 0.18 then
+					reverse = true
+				end
+			end
+
+			-- SPEED BYPASS: velocity first; CFrame only on larger snaps (less freeze feel)
+			if reverse and delta > thr then
+				local push = lastH.Magnitude > 0.3 and lastH.Unit or (moveDir.Magnitude > 0.05 and moveDir.Unit or nil)
+				if moveDir.Magnitude < 0.1 then
+					if delta > 0.4 then
+						local rot = hrp.CFrame - hrp.CFrame.Position
+						hrp.CFrame = CFrame.new(lastProtectPos) * rot
+					end
+					local v = hrp.AssemblyLinearVelocity
+					hrp.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+					pos = hrp.Position
+					vel = hrp.AssemblyLinearVelocity
+				elseif push then
+					local want = targetWalkSpeed or walk
+					local dir = moveDir.Magnitude > 0.06 and moveDir.Unit or push
+					local vy = inAir and ((lastProtectVel and lastProtectVel.Y) or vel.Y) or vel.Y
+					hrp.AssemblyLinearVelocity = Vector3.new(dir.X * want, vy, dir.Z * want)
+					if delta > 1.4 then
+						local fix = lastProtectPos + dir * math.min(delta * 0.4, want * dt * 2.2)
+						fix = Vector3.new(fix.X, pos.Y, fix.Z)
+						local rot = hrp.CFrame - hrp.CFrame.Position
+						hrp.CFrame = CFrame.new(fix) * rot
+					end
+					pos = hrp.Position
+					vel = hrp.AssemblyLinearVelocity
+				end
+			elseif (not reverse) and delta > math.max(thr, 0.55) and moveDir.Magnitude > 0.05 then
+				local dir = moveDir.Unit
+				local want = targetWalkSpeed or walk
+				hrp.AssemblyLinearVelocity = Vector3.new(dir.X * want, vel.Y, dir.Z * want)
+				if delta > 2.2 then
+					local fix = lastProtectPos + dir * want * dt
+					fix = Vector3.new(fix.X, pos.Y, fix.Z)
+					local rot = hrp.CFrame - hrp.CFrame.Position
+					hrp.CFrame = CFrame.new(fix) * rot
+				end
+				pos = hrp.Position
+				vel = hrp.AssemblyLinearVelocity
+			end
+		end
+
+		-- full target speed (main anti-TP while running)
+		if targetWalkSpeed and targetWalkSpeed > 16.5 and moveDir.Magnitude > 0.02 then
+			local want = targetWalkSpeed
+			local dir = moveDir.Unit
+			local y = hrp.AssemblyLinearVelocity.Y
+			hrp.AssemblyLinearVelocity = Vector3.new(dir.X * want, y, dir.Z * want)
+			local hv = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z)
+			if hv.Magnitude < want * 0.8 or (hv.Magnitude > 0.2 and hv.Unit:Dot(dir) < 0.75) then
+				hrp.AssemblyLinearVelocity = Vector3.new(dir.X * want, hrp.AssemblyLinearVelocity.Y, dir.Z * want)
+			end
+			vel = hrp.AssemblyLinearVelocity
+		end
+		-- anti-reset vs Hyperon/Bufuron while lagging / running
+		if lagging or protectActive() or (targetWalkSpeed and targetWalkSpeed > 16.5) then
+			pcall(function()
+				if hum.BreakJointsOnDeath ~= false then hum.BreakJointsOnDeath = false end
+				if hum.RequiresNeck ~= false then hum.RequiresNeck = false end
+				if hum.Health <= 30 then
+					hum.Health = math.max(hum.MaxHealth or 100, 100)
+				end
+				if hum.PlatformStand then hum.PlatformStand = false end
+				if hum.Sit then hum.Sit = false end
+				hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+				hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false)
+				local st = hum:GetState()
+				if st == Enum.HumanoidStateType.Dead
+					or st == Enum.HumanoidStateType.Ragdoll
+					or st == Enum.HumanoidStateType.FallingDown
+					or st == Enum.HumanoidStateType.Physics then
+					hum:ChangeState(Enum.HumanoidStateType.Running)
+				end
+			end)
+		end
+
+		lastProtectPos = pos
+		lastProtectVel = vel
+	end)
+end
+
+
+-- Pause markers (deferred — less inject noise)
+task.defer(function()
+	pcall(function()
+		local PPS = game:GetService("ProximityPromptService")
+		PPS.PromptShown:Connect(function()
+			lagPausedUntil = math.max(lagPausedUntil, tick() + 2)
+		end)
+		PPS.PromptTriggered:Connect(function()
+			lagPausedUntil = math.max(lagPausedUntil, tick() + 2)
+		end)
+	end)
+end)
+
+local function hookCharTools(char)
+	if not char then return end
+	local function hookTool(tool)
+		if not tool or not tool:IsA("Tool") then return end
+		if tool:GetAttribute("DritlowPktHook") then return end
+		tool:SetAttribute("DritlowPktHook", true)
+		tool.Activated:Connect(function()
+			-- bat aimbot / swing needs clean remote window
+			lagPausedUntil = math.max(lagPausedUntil, tick() + 2.2)
+		end)
+		tool.Equipped:Connect(function()
+			local n = string.lower(tool.Name)
+			if n:find("brain") or n:find("rot") or n:find("steal") then
+				lagPausedUntil = math.max(lagPausedUntil, tick() + 5)
+			elseif n:find("bat") then
+				lagPausedUntil = math.max(lagPausedUntil, tick() + 2.2)
+			end
+		end)
+	end
+	char.ChildAdded:Connect(function(c)
+		if c:IsA("Tool") then hookTool(c) end
+	end)
+	for _, c in ipairs(char:GetChildren()) do
+		if c:IsA("Tool") then hookTool(c) end
+	end
+end
+if LP.Character then hookCharTools(LP.Character) end
+LP.CharacterAdded:Connect(hookCharTools)
+
+-- Within 3 studs of brainrot: pause NETWORK lag only (anti-TP stays ON).
+-- After brainrot equipped: resume lag + speed protect for carry.
+local BRAINROT_PAUSE_RADIUS = 3
+-- nearBrainrot declared at top
+
+local function isBrainrotName(s)
+	s = string.lower(tostring(s or ""))
+	return s:find("brainrot") or s:find("brain") or s:find("steal") or (s:find("rot") and not s:find("root"))
+end
+
+local function getWorldPos(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") then return inst:GetPivot().Position end
+	local p = inst.Parent
+	if p and p:IsA("BasePart") then return p.Position end
+	if p and p:IsA("Model") then return p:GetPivot().Position end
+	return nil
+end
+
+-- light check: only nearby parts (no full workspace scan = no lag)
+local function nearBrainrotPrompt(hrp)
+	if not hrp then return false end
+	local ok, parts = pcall(function()
+		return workspace:GetPartBoundsInRadius(hrp.Position, BRAINROT_PAUSE_RADIUS + 2)
+	end)
+	if not ok or not parts then return false end
+	for _, part in ipairs(parts) do
+		local inst = part
+		for _ = 1, 4 do
+			if not inst then break end
+			if isBrainrotName(inst.Name) then return true end
+			local prompt = inst:FindFirstChildOfClass("ProximityPrompt")
+			if prompt and prompt.Enabled then return true end
+			inst = inst.Parent
+		end
+	end
+	return false
+end
+
+local function hasBrainrotInHands()
+	local char = LP.Character
+	if not char then return false end
+	local tool = char:FindFirstChildOfClass("Tool")
+	return tool and isBrainrotName(tool.Name) or false
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.25)
+		if not lagging then
+			nearBrainrot = false
+		else
+			pcall(function()
+				local char = LP.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if not hrp then return end
+
+				-- pickup zone: pause net so auto-steal works
+				if (not hasBrainrotInHands()) and nearBrainrotPrompt(hrp) then
+					nearBrainrot = true
+					lagPausedUntil = tick() + 0.6
+					return
+				end
+
+				-- carrying + near prompt/plot: pause net so deposit can go through
+				-- (or user can stop lagger at base — stop is instant)
+				if hasBrainrotInHands() and nearBrainrotPrompt(hrp) then
+					nearBrainrot = true
+					lagPausedUntil = tick() + 0.8
+					return
+				end
+
+				nearBrainrot = false
+			end)
+		end
+	end
+end)
+
+
+local function startLagging()
+	if lagging or stopping then return end
+	updateIntensity()
+	-- resolve lag remote once on start
+	pcall(function()
+		if not Event then
+			Event = resolveEvent()
+		end
+	end)
+	lagging = true
+	paintRunning()
+	playSfx("Start")
+	pcall(installProtectHooks)
+	startSpeedProtect()
+
+	-- REAL network load targeting ~1500ms ping, client never freezes (yielded loops)
+	-- payload small; burst paced so FPS stays ok while server queue grows
+	local payload = buildPayload(24)
+	local function shouldLagNet()
+		if not lagging then return false end
+		if nearBrainrot then return false end
+		if tick() < (lagPausedUntil or 0) then return false end
+		return true
+	end
+
+	if Event then
+		-- Smooth high-ping lag: many small FireServer waves + yield (no client freeze)
+		lagThread = task.spawn(function()
+			while lagging do
+				if shouldLagNet() then
+					local power = math.clamp(intensity or 5000, 1000, 90000)
+					-- smaller micro-bursts = high queue, smooth FPS
+					local burst = math.clamp(math.floor(power / 900), 6, 35)
+					for i = 1, burst do
+						if not lagging then break end
+						pcall(function()
+							Event:FireServer(payload)
+						end)
+						if i % 8 == 0 then task.wait() end -- yield mid-burst
+					end
+				end
+				task.wait(0.02)
+			end
+		end)
+		lagThread2 = task.spawn(function()
+			while lagging do
+				if shouldLagNet() then
+					local power = math.clamp(intensity or 5000, 1000, 90000)
+					local burst = math.clamp(math.floor(power / 1100), 4, 28)
+					for i = 1, burst do
+						if not lagging then break end
+						pcall(function()
+							Event:FireServer(0, payload)
+						end)
+						if i % 6 == 0 then task.wait() end
+					end
+				end
+				task.wait(0.025)
+			end
+		end)
+		StatusLabel.Text = "Status: PING ~5000 + SPEED (smooth)"
+		StatusLabel.TextColor3 = Color3.fromRGB(100, 220, 140)
+	else
+		lagThread = nil
+		lagThread2 = nil
+		StatusLabel.Text = "Status: NO REMOTE (speed only)"
+		StatusLabel.TextColor3 = Color3.fromRGB(255, 180, 80)
+	end
+end
+
+local function stopLagging()
+	if not lagging then return end
+	-- INSTANT net stop: lagging=false first so loops exit; cancel threads hard
+	lagging = false
+	stopping = true
+	nearBrainrot = false
+	lagPausedUntil = 0
+	local t1, t2 = lagThread, lagThread2
+	lagThread, lagThread2 = nil, nil
+	pcall(function() if t1 then task.cancel(t1) end end)
+	pcall(function() if t2 then task.cancel(t2) end end)
+	-- second cancel pass (ensure no residual FireServer)
+	pcall(function() if t1 then task.cancel(t1) end end)
+	pcall(function() if t2 then task.cancel(t2) end end)
+	-- ping UI off instantly (real ping drops as spam stops)
+	pcall(function()
+		PingLabel.Visible = false
+		PingLabel.Text = "Ping: -- ms"
+		PingLabel.TextColor3 = TEXT_DIM
+	end)
+
+	-- Anti-TP window after stop: hold against AC rubberband, player can still walk
+	pcall(function()
+		local char = LP.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			lastProtectPos = hrp.Position
+			lastProtectVel = hrp.AssemblyLinearVelocity
+			-- do NOT freeze / zero velocity
+		end
+	end)
+	local HOLD = 25 -- seconds post-stop anti-TP + anti-hop (can still walk)
+	postStopProtectUntil = tick() + HOLD
+	StatusLabel.Text = "Status: HOLD ANTI-TP " .. tostring(HOLD) .. "s"
+	StatusLabel.TextColor3 = Color3.fromRGB(120, 200, 255)
+	-- keep speed protect running (anti-TP only); no lag spam
+	task.delay(HOLD + 0.15, function()
+		if not lagging then
+			pcall(function()
+				local char = LP.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if hrp then
+					lastProtectPos = hrp.Position
+					lastProtectVel = hrp.AssemblyLinearVelocity
+				end
+			end)
+			stopSpeedProtect()
+			postStopProtectUntil = 0
+			lastProtectPos = nil
+			lastProtectVel = nil
+		end
+	end)
+
+	-- no FireServer on stop
+
+	StartBtn.Text = "STOPPING..."
+	StatusLabel.Text = "Status: STOPPING"
+	tween(StartBtn, {BackgroundColor3 = Color3.fromRGB(90, 90, 90)}, 0.15)
+	playSfx("Stop")
+
+	task.spawn(function()
+		task.wait(0.35)
+		stopping = false
+		if not lagging then
+			paintIdle()
+		end
+	end)
+end
+
+-- ============ HOVER ============
+local function attachHover(b)
+	b.MouseEnter:Connect(function()
+		if (b == PCBtn and currentMode == "PC") or (b == MobileBtn and currentMode == "Mobile") then
+		else
+			tween(b, {BackgroundColor3 = BG_HOVER}, 0.12)
+		end
+		playSfx("Hover")
+	end)
+	b.MouseLeave:Connect(function()
+		if b == PCBtn and currentMode == "PC" then
+			tween(b, {BackgroundColor3 = BG_ACTIVE}, 0.12)
+		elseif b == MobileBtn and currentMode == "Mobile" then
+			tween(b, {BackgroundColor3 = BG_ACTIVE}, 0.12)
+		else
+			tween(b, {BackgroundColor3 = BG_INPUT}, 0.12)
+		end
+	end)
+end
+
+attachHover(KeyBtn)
+attachHover(PCBtn)
+attachHover(MobileBtn)
+
+StartBtn.MouseEnter:Connect(function()
+	if not lagging and not stopping then
+		tween(StartBtn, {BackgroundColor3 = BG_HOVER}, 0.12)
+	end
+	playSfx("Hover")
+end)
+StartBtn.MouseLeave:Connect(function()
+	if not lagging and not stopping then
+		tween(StartBtn, {BackgroundColor3 = BG_INPUT}, 0.12)
+	end
+end)
+
+IntBox.FocusLost:Connect(function()
+	updateIntensity()
+	playSfx("Click")
+	saveConfig()
+end)
+
+StartBtn.MouseButton1Click:Connect(function()
+	playSfx("Click")
+	if lagging then
+		stopLagging()
+	elseif not stopping then
+		startLagging()
+	end
+end)
+
+PCBtn.MouseButton1Click:Connect(function()
+	playSfx("Click")
+	setMode("PC")
+	saveConfig()
+end)
+
+MobileBtn.MouseButton1Click:Connect(function()
+	playSfx("Click")
+	setMode("Mobile")
+	saveConfig()
+end)
+
+KeyBtn.MouseButton1Click:Connect(function()
+	if listeningForKey then return end
+	listeningForKey = true
+	KeyBtn.Text = "[...]"
+	tween(KeyBtn, {BackgroundColor3 = BG_HOVER}, 0.15)
+	playSfx("Keybind")
+end)
+
+UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if listeningForKey then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			listeningForKey = false
+			applyKeybind(keyToName(input.KeyCode))
+			tween(KeyBtn, {BackgroundColor3 = BG_INPUT}, 0.15)
+			playSfx("Keybind")
+			saveConfig()
+		end
+		return
+	end
+	if input.KeyCode == toggleKey then
+		playSfx("Toggle")
+		if lagging then
+			stopLagging()
+		elseif not stopping then
+			startLagging()
+		end
+	end
+end)
+
+-- drag
+local dragging, dragStart, startPos
+TopBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = Main.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+				saveConfig()
+			end
+		end)
+	end
+end)
+UIS.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch) then
+		local d = input.Position - dragStart
+		Main.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + d.X,
+			startPos.Y.Scale, startPos.Y.Offset + d.Y
+		)
+	end
+end)
+
+-- real ping from Stats while ON; hide instantly when OFF
+task.spawn(function()
+	while gui.Parent do
+		if lagging then
+			PingLabel.Visible = true
+			local ok, ping = pcall(function()
+				return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+			end)
+			if ok and type(ping) == "number" then
+				PingLabel.Text = string.format("Ping: %d ms", math.floor(ping))
+				if ping >= 1000 then
+					PingLabel.TextColor3 = Color3.fromRGB(100, 255, 140)
+				elseif ping >= 400 then
+					PingLabel.TextColor3 = Color3.fromRGB(255, 200, 80)
+				else
+					PingLabel.TextColor3 = Color3.fromRGB(180, 180, 180)
+				end
+			else
+				PingLabel.Text = "Ping: ..."
+			end
+		else
+			if PingLabel.Visible then
+				PingLabel.Visible = false
+				PingLabel.Text = "Ping: -- ms"
+				PingLabel.TextColor3 = TEXT_DIM
+			end
+		end
+		task.wait(0.2)
+	end
+end)
+
+-- intro (safe: never leave Main at size 0)
+pcall(function()
+	Main.Size = PC_SIZE
+	Main.BackgroundTransparency = 0
+	Main.Visible = true
+	BgImage.ImageTransparency = 0.15
+	Overlay.BackgroundTransparency = 0.55
+end)
+
+task.defer(function()
+	pcall(loadConfig)
+	pcall(function()
+		if currentMode == "PC" then
+			PCBtn.BackgroundColor3 = BG_ACTIVE
+		else
+			MobileBtn.BackgroundColor3 = BG_ACTIVE
+			setMode("Mobile")
+		end
+	end)
+	pcall(function()
+		Main.Visible = true
+		Main.Size = (currentMode == "Mobile") and MOBILE_SIZE or PC_SIZE
+	end)
+end)
+paintIdle()
+
+task.spawn(function()
+	while gui and gui.Parent do
+		task.wait(0.25)
+		if lagging then
+			if nearBrainrot or tick() < lagPausedUntil then
+				StatusLabel.Text = "Status: PAUSE 3st (anti-TP)"
+				StatusLabel.TextColor3 = Color3.fromRGB(120, 200, 255)
+			else
+				StatusLabel.Text = "Status: PING ~5000 + SPEED"
+				StatusLabel.TextColor3 = Color3.fromRGB(100, 220, 140)  
+			end
+		end
+	end
+end)
+
+-- FORCE PACKET GUI
+pcall(function()
+	if gui and not gui.Parent then
+		pcall(function() if gethui then gui.Parent = gethui() end end)
+		pcall(function() if not gui.Parent then gui.Parent = game:GetService("CoreGui") end end)
+		pcall(function()
+			if not gui.Parent then
+				local pg = LP:FindFirstChildOfClass("PlayerGui")
+				if pg then gui.Parent = pg end
+			end
+		end)
+	end
+	if Main then Main.Visible = true end
+end)
+
+-- protect hooks install on Start only (see installProtectHooks)
+print("[Dritlow Packet] Loaded")
+
